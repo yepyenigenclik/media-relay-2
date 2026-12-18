@@ -230,6 +230,11 @@ def poll_channel(state):
     if seen and now - seen > STALE_AFTER and state.get("tg_known"):
         _set_known(state, [])
         log("Uyari: kanal takibi uzun sure durdu; yeni bir gonderiye kadar devam mesaji eklenmeyecek.")
+    bot_id = BOT_TOKEN.split(":", 1)[0]
+    if state.get("tg_bot") != bot_id:
+        # Bot degistiyse eski botun guncelleme sirasi gecersizdir.
+        state.pop("tg_offset", None)
+        state["tg_bot"] = bot_id
     offset = state.get("tg_offset")
     try:
         while True:
