@@ -35,6 +35,9 @@ VIDEO_TARGET = 44 * 1024 * 1024 # sikistirma hedefi
 THUMB_MAX = 200 * 1024          # Telegram kapak siniri
 MISS_CONFIRM = 2                # silme icin ardisik dogrulama sayisi
 MAX_FAIL = 3                    # bir gonderi icin en fazla deneme
+MEDIA_TRIES = 4                 # medya gelmezse baglantiya gecmeden once deneme sayisi
+LINK_TRIES = 7                  # baglanti onizlemesi hazir degilse toplam deneme sayisi
+FFMPEG_TIMEOUT = 120            # ffmpeg kurulumu icin en fazla sure (sn)
 REFRESH_AFTER = 45 * 86400      # aylik is kacarsa sync token'i kendisi yeniler
 FIELDS = "id,caption,media_type,media_url,thumbnail_url,permalink,timestamp"
 CHILD_FIELDS = "id,media_type,media_url,thumbnail_url"
@@ -75,6 +78,14 @@ class ApiError(Exception):
         self.where, self.status, self.code, self.subcode = where, status, code, subcode
         self.desc = clean(desc)
         super().__init__(f"{where}: http={status} kod={code} alt={subcode} {self.desc}".strip())
+
+
+class NotReady(Exception):
+    """Gonderi henuz aktarilmaya hazir degil; sonraki calismada denenir."""
+
+
+class PostGone(Exception):
+    """Gonderi Instagram'da artik yok."""
 
 
 # --------------------------------------------------------------------------- #
@@ -412,9 +423,10 @@ def ffmpeg_ready():
     if _FF is None:
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
             log("ffmpeg kuruluyor...")
+            # Paket sunucusu yavassa calismayi dakikalarca bekletmesin.
             subprocess.run(
-                "sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive "
-                "apt-get install -y -qq ffmpeg",
+                f"sudo timeout -k 10 {FFMPEG_TIMEOUT} sh -c 'apt-get update -qq && "
+                "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg'",
                 shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         _FF = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
         if not _FF:
@@ -493,7 +505,7 @@ def prepare_video(url, thumb_url, tmp, tag):
         info["w"], info["h"], info["d"] = probe(src)
     if os.path.getsize(src) > VIDEO_MAX:
         if not ff:
-            return None
+            raise NotReady("buyuk video icin ffmpeg gerekli")
         dst = os.path.join(tmp, f"{tag}_c.mp4")
         log("Video 49 MB'tan buyuk, sikistiriliyor...")
         if not compress(src, dst, info["d"]):
@@ -562,7 +574,34 @@ def send_text_only(caption, link):
                               "link_preview_options": preview(link)})
 
 
-def send_post(post, token):
+def preview_ready(link):
+    """Instagram, Telegram'in onizleme icin okudugu bilgileri sunuyor mu?"""
+    try:
+        r = requests.get(link, timeout=30,
+                         headers={"User-Agent": "TelegramBot (like TwitterBot)"})
+    except requests.RequestException:
+        return False
+    return r.status_code == 200 and "og:image" in r.text
+
+
+def check_link(post, token, tries):
+    """Baglanti gondermeden once gonderinin yasadigini ve onizlemenin hazir
+    oldugunu dogrular."""
+    try:
+        ig_get(post["id"], token, fields="id")
+    except ApiError as e:
+        if e.status == 400 and e.code == 100:
+            if tries < LINK_TRIES:
+                raise NotReady("gonderi Instagram'da bulunamadi")
+            raise PostGone()
+        raise
+    link = post.get("permalink") or ""
+    if tries < LINK_TRIES and not (link and preview_ready(link)):
+        raise NotReady("baglanti onizlemesi hazir degil")
+
+
+def send_post(post, token, tries=LINK_TRIES):
+    """tries: bu gonderi icin kacinci deneme oldugu (1'den baslar)."""
     caption = post.get("caption") or ""
     link = post.get("permalink") or ""
     record = {"msg_ids": [], "caption_msg_id": None, "extra_msg_id": None,
@@ -574,11 +613,19 @@ def send_post(post, token):
     else:
         items = [post]
 
+    if tries < MEDIA_TRIES and (not items or any(not it.get("media_url") for it in items)):
+        raise NotReady("Instagram medyayi henuz vermedi")
+
     with tempfile.TemporaryDirectory() as tmp:
         prepared = []
         for i, it in enumerate(items):
             if it.get("media_type") == "VIDEO":
-                v = prepare_video(it.get("media_url"), it.get("thumbnail_url"), tmp, f"v{i}")
+                try:
+                    v = prepare_video(it.get("media_url"), it.get("thumbnail_url"), tmp, f"v{i}")
+                except NotReady:
+                    if tries < MEDIA_TRIES:
+                        raise
+                    v = None
                 if v:
                     prepared.append(("video", v))
             elif it.get("media_url"):
@@ -588,6 +635,7 @@ def send_post(post, token):
 
         if not prepared:
             # Video cok buyuk veya medya API'de yok (or. telifli muzik): metin + baglanti
+            check_link(post, token, tries)
             msg = send_text_only(caption, link)
             record.update(msg_ids=[msg["message_id"]], caption_msg_id=msg["message_id"],
                           is_text_only=True)
@@ -654,7 +702,13 @@ def sync(state, token):
     data.sort(key=lambda p: p.get("timestamp", ""))
     posts = state.setdefault("posts", {})
     fails = state.setdefault("fail", {})
+    waits = state.setdefault("wait", {})
     code = 0
+
+    # Listeden dusen (silinen) gonderilerin bekleme kaydini temizle
+    listed = {p["id"] for p in data}
+    for pid in [k for k in waits if k not in listed]:
+        del waits[pid]
 
     if not state.get("init"):
         state["init"] = True
@@ -675,11 +729,22 @@ def sync(state, token):
         if p.get("media_type") not in SUPPORTED:
             state["last_ts"] = p["timestamp"]
             continue
+        tries = waits.get(pid, 0) + 1
         try:
-            posts[pid] = send_post(p, token)
+            posts[pid] = send_post(p, token, tries)
             state["last_ts"] = p["timestamp"]
             fails.pop(pid, None)
+            waits.pop(pid, None)
             sent += 1
+        except NotReady as e:
+            waits[pid] = tries
+            log(f"Bilgi: gonderi bekletiliyor (deneme {tries}/{LINK_TRIES}): {e}")
+            break  # sirayi korumak icin daha yenileri de bekler
+        except PostGone:
+            waits.pop(pid, None)
+            fails.pop(pid, None)
+            state["last_ts"] = p["timestamp"]
+            log("Bilgi: gonderi Instagram'dan silinmis, aktarilmadi.")
         except Exception as e:  # noqa: BLE001
             n = fails.get(pid, 0) + 1
             fails[pid] = n
@@ -688,6 +753,7 @@ def sync(state, token):
             if n >= MAX_FAIL:
                 state["last_ts"] = p["timestamp"]
                 fails.pop(pid, None)
+                waits.pop(pid, None)
                 log("Gonderi atlandi.")
             code = 1
             break  # sirayi korumak icin daha yenileri sonraki calistirmaya kalir
