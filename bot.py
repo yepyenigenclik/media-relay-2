@@ -413,22 +413,30 @@ def download(url, path):
         raise ApiError("indirme", desc=type(e).__name__)
 
 
-_FF = None
+_FF = None                  # None: henuz bakilmadi, "": yok, aksi halde ffmpeg yolu
 
 
 def ffmpeg_ready():
-    """ffmpeg yalnizca video geldiginde (gerekirse) kurulur; boylece
-    cogu bos calisma hizli biter."""
+    """ffmpeg'in yolunu dondurur (yoksa bos metin). Program pip paketiyle hazir
+    gelir; paket calismazsa sureyle sinirli olarak apt'den kurulmaya calisilir."""
     global _FF
     if _FF is None:
-        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        _FF = ""
+        try:
+            import imageio_ffmpeg
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+            run([exe, "-version"], 60)
+            _FF = exe
+        except Exception:
+            _FF = shutil.which("ffmpeg") or ""
+        if not _FF:
             log("ffmpeg kuruluyor...")
             # Paket sunucusu yavassa calismayi dakikalarca bekletmesin.
             subprocess.run(
                 f"sudo timeout -k 10 {FFMPEG_TIMEOUT} sh -c 'apt-get update -qq && "
                 "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg'",
                 shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        _FF = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+            _FF = shutil.which("ffmpeg") or ""
         if not _FF:
             log("Uyari: ffmpeg kullanilamiyor; kapak ve sikistirma yapilamayacak.")
     return _FF
@@ -440,16 +448,19 @@ def run(cmd, timeout=1800):
 
 
 def probe(path):
+    """Videonun (genislik, yukseklik, sure) bilgisini ffmpeg ciktisindan okur."""
     try:
-        out = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
-                   "-show_entries", "stream=width,height:format=duration",
-                   "-of", "json", path], 120)
-        j = json.loads(out)
-        s = (j.get("streams") or [{}])[0]
-        return (int(s.get("width") or 0), int(s.get("height") or 0),
-                float((j.get("format") or {}).get("duration") or 0))
+        # Cikti dosyasi verilmedigi icin ffmpeg bilgiyi yazip hata koduyla cikar.
+        out = subprocess.run([ffmpeg_ready(), "-hide_banner", "-i", path],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                             timeout=120).stderr.decode("utf-8", "replace")
     except Exception:
         return 0, 0, 0.0
+    size = re.search(r"Stream #.*?Video:.*?[ ,](\d{2,5})x(\d{2,5})[ ,\r\n]", out)
+    dur = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", out)
+    w, h = (int(size.group(1)), int(size.group(2))) if size else (0, 0)
+    d = int(dur.group(1)) * 3600 + int(dur.group(2)) * 60 + float(dur.group(3)) if dur else 0.0
+    return w, h, d
 
 
 VIDEO_SCALE = "scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))'"
@@ -466,7 +477,7 @@ def compress(src, dst, duration):
         if vbr < 100_000:
             return False
         try:
-            run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vf", VIDEO_SCALE,
+            run([ffmpeg_ready(), "-y", "-v", "error", "-i", src, "-vf", VIDEO_SCALE,
                  "-c:v", "libx264", "-preset", "veryfast", "-b:v", str(vbr),
                  "-maxrate", str(int(vbr * 1.3)), "-bufsize", str(vbr * 2),
                  "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", str(abr), "-ac", "2",
@@ -483,7 +494,7 @@ def make_thumb(src, dst, from_video=False):
     for seek in seeks:
         for q in (3, 6, 10, 16, 24, 31):
             try:
-                run(["ffmpeg", "-y", "-v", "error", *seek, "-i", src, "-frames:v", "1",
+                run([ffmpeg_ready(), "-y", "-v", "error", *seek, "-i", src, "-frames:v", "1",
                      "-vf", THUMB_SCALE, "-q:v", str(q), "-update", "1", dst], 120)
             except Exception:
                 break
@@ -806,6 +817,24 @@ def sync(state, token):
     return code
 
 
+def ffmpeg_selftest():
+    """Kucuk bir deneme videosu uretip kapak ve sikistirma adimlarini dener."""
+    if not ffmpeg_ready():
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        src, dst, th = (os.path.join(tmp, n) for n in ("a.mp4", "b.mp4", "t.jpg"))
+        try:
+            run([ffmpeg_ready(), "-y", "-v", "error", "-f", "lavfi", "-i",
+                 "testsrc=size=360x640:rate=25:duration=2", "-f", "lavfi", "-i",
+                 "sine=duration=2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                 "-c:a", "aac", src], 120)
+        except Exception:
+            return False
+        w, h, d = probe(src)
+        return ((w, h) == (360, 640) and d > 1 and compress(src, dst, d)
+                and make_thumb(src, th, from_video=True))
+
+
 def check(token):
     """Kanala hicbir sey gondermeden baglantilari ve yetkileri dogrular."""
     ok = True
@@ -831,6 +860,8 @@ def check(token):
     except ApiError as e:
         log(f"Telegram: HATA {e}")
         ok = False
+    log("Video araci: " + ("OK." if ffmpeg_selftest() else
+                           "calismiyor (videolar kapaksiz gider)."))
     log("SONUC: " + ("her sey hazir." if ok else "duzeltilmesi gereken sorun var."))
     return 0 if ok else 1
 
