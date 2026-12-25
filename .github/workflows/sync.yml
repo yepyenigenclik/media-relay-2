@@ -26,7 +26,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # Sirada bekleyen calisma, siraya girdigi andaki degil su anki durumu okumali.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - uses: actions/setup-python@v5
         with:
@@ -53,5 +56,5 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add state.enc
             git commit -q -m "update"
-            git push -q
+            git push -q || { git pull -q --rebase && git push -q; }
           fi
